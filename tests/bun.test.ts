@@ -353,6 +353,75 @@ describe('Bun gateway adapter', () => {
 		}
 	});
 
+	/* PaaS Studio is served under the platform's own origin, so the browser
+	 * sends the platform's session cookie with every Studio request; the
+	 * gateway must be able to keep it from the untrusted upstream, over HTTP
+	 * and WebSocket alike (2026-12-07). */
+	test('forwardHeaders shapes what the upstream receives, over HTTP and WebSocket', async () => {
+		const seen: string[] = [];
+		const upstream = Bun.serve({
+			fetch: (request, server) => {
+				seen.push(`${new URL(request.url).pathname} cookie=${request.headers.get('cookie')}`);
+				if (server.upgrade(request)) return undefined;
+
+				return new Response('ok');
+			},
+			port: 0,
+			websocket: { message: () => {}, open: (socket) => socket.close() }
+		});
+		const keep = /^studio_/u;
+		const gateway = Bun.serve({
+			...createBunGateway({
+				forwardHeaders: (headers, request) => {
+					expect(request.headers.get('cookie')).toContain('session=');
+					const kept = (headers.get('cookie') ?? '')
+						.split(';')
+						.map((pair) => pair.trim())
+						.filter((pair) => keep.test(pair.split('=')[0] ?? ''));
+					if (kept.length > 0) headers.set('cookie', kept.join('; '));
+					else headers.delete('cookie');
+				},
+				resolve: () => ({ tenantId: 'alpha' }),
+				router: createRouter({
+					perTenantConnectionCap: 4,
+					shards: [
+						{
+							id: 'alpha',
+							tenants: ['alpha'],
+							url: `http://127.0.0.1:${upstream.port}`
+						}
+					]
+				})
+			}),
+			port: 0
+		});
+		const cookie = 'session=secret; studio_actor=a; theme=dark';
+
+		try {
+			await fetch(`http://127.0.0.1:${gateway.port}/page`, {
+				headers: { cookie }
+			});
+			await fetch(`http://127.0.0.1:${gateway.port}/bare`, {
+				headers: { cookie: 'session=secret' }
+			});
+			const socket = new (WebSocket as unknown as {
+				new (url: string, options?: Bun.WebSocketOptions): WebSocket;
+			})(`ws://127.0.0.1:${gateway.port}/live`, { headers: { cookie } });
+			await new Promise((resolve) => {
+				socket.addEventListener('close', resolve, { once: true });
+			});
+
+			expect(seen).toEqual([
+				'/page cookie=studio_actor=a',
+				'/bare cookie=null',
+				'/live cookie=studio_actor=a'
+			]);
+		} finally {
+			closeServer(gateway);
+			closeServer(upstream);
+		}
+	});
+
 	/* A port nothing listens on: connecting is refused, the way a host whose
 	 * workload died answers. */
 	const deadUrl = async () => {

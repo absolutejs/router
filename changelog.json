@@ -5,6 +5,20 @@
 		{
 			"changes": [
 				{
+					"detail": "Called with the headers the gateway is about to send (after its own forwarding headers) and the client's request, for every request and WebSocket handshake. Use it to keep credentials meant for the gateway's own origin, such as its session cookies, away from an upstream that shouldn't hold them; rewriting the client's request instead would break a WebSocket upgrade.",
+					"kind": "added",
+					"summary": "forwardHeaders: shape what the upstream receives",
+					"symbols": [
+						"BunGatewayOptions"
+					]
+				}
+			],
+			"date": "2026-12-07",
+			"version": "0.11.0"
+		},
+		{
+			"changes": [
+				{
 					"detail": "`perTenantConnectionCap` also takes a function of the tenant id, read on every `route()`, so one router can give a dev-mode site that loads dozens of modules at once a higher cap than an app that should never hold more than a few. A number works as before.",
 					"kind": "added",
 					"summary": "A connection cap per tenant",
