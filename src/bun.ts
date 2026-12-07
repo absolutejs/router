@@ -118,6 +118,16 @@ export type BunGatewayOptions = {
 	 */
 	onUpstreamFailure?: (failure: UpstreamFailure) => void;
 	onError?: (error: unknown, request: Request) => void;
+	/**
+	 * Adjust the headers sent to the upstream, after the gateway has set its
+	 * own (forwarding, Host, hop-by-hop removal). Called for every request
+	 * and every WebSocket handshake it forwards, with the client's request.
+	 * Use it to keep credentials meant for the gateway's own origin (its
+	 * session cookies, say) away from an upstream that shouldn't hold them:
+	 * the client's request itself can't be rewritten without breaking a
+	 * WebSocket upgrade. Added in 0.11.0.
+	 */
+	forwardHeaders?: (headers: Headers, request: Request) => void;
 };
 
 export type BunGatewaySocketData = {
@@ -156,7 +166,7 @@ const deleteHeaders = (headers: Headers, names: readonly string[]) => {
 
 type Forwarding = Pick<
 	BunGatewayOptions,
-	'preserveHost' | 'publicProtocol' | 'trustForwardedFor'
+	'forwardHeaders' | 'preserveHost' | 'publicProtocol' | 'trustForwardedFor'
 >;
 
 const forwardedHeaders = (
@@ -184,6 +194,7 @@ const forwardedHeaders = (
 			prior ? `${prior}, ${clientAddress.address}` : clientAddress.address
 		);
 	}
+	forwarding.forwardHeaders?.(headers, request);
 
 	return headers;
 };
