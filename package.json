@@ -1,6 +1,6 @@
 {
 	"name": "@absolutejs/router",
-	"version": "0.11.2",
+	"version": "0.11.3",
 	"description": "Multi-tenant connection routing primitive for Bun PaaS gateways. Consistent-hash tenant→shard, per-tenant connection cap, per-tenant rate limit, healthy-shard skip. The library that goes in front of N @absolutejs/runtime instances.",
 	"repository": {
 		"type": "git",
@@ -57,12 +57,24 @@
 			"types": "./dist/bun.d.ts",
 			"import": "./dist/bun.js",
 			"default": "./dist/bun.js"
-		}
+		},
+		"./manifest": {
+			"types": "./manifest.d.mts",
+			"import": "./manifest.mjs",
+			"default": "./manifest.mjs"
+		},
+		"./manifest.json": "./manifest.json"
 	},
 	"files": [
 		"CHANGELOG.md",
 		"README.md",
 		"changelog.json",
-		"dist"
-	]
+		"dist",
+		"manifest.json",
+		"manifest.mjs",
+		"manifest.d.mts"
+	],
+	"absolutejs": {
+		"manifestContract": 2
+	}
 }

@@ -1,0 +1,23 @@
+{
+	"contract": 2,
+	"identity": {
+		"name": "@absolutejs/router",
+		"category": "infrastructure",
+		"tagline": "Route connections across tenants in a Bun gateway",
+		"description": "Multi-tenant connection routing primitive for Bun PaaS gateways. Consistent-hash tenant→shard, per-tenant connection cap, per-tenant rate limit, healthy-shard skip. The library that goes in front of N @absolutejs/runtime instances.",
+		"docsUrl": "https://github.com/absolutejs/router"
+	},
+	"discovery": {
+		"intents": ["route connections across tenants in a Bun gateway"],
+		"keywords": ["infrastructure", "router"]
+	},
+	"integration": {
+		"mode": "code-first",
+		"description": "Import @absolutejs/router in application code. Additional entry points include ./bun."
+	},
+	"settings": {
+		"type": "object",
+		"properties": {}
+	},
+	"wiring": []
+}
