@@ -121,6 +121,7 @@ export type AllowHook = (tenantId: string) => boolean;
 export type ShardLoadFn = (shardId: string) => number;
 
 export type RouterOptions = {
+	/** Maximum resident tenant buckets. Default 10000. */ maxTenants?: number;
 	/** Initial shard set. Can be empty (every `route()` returns `no-shards`). */
 	shards: Shard[];
 	/** Hash strategy. Default `'jump'`. Only consulted for `'sticky'` balancing. */
@@ -288,7 +289,15 @@ export type RouterSnapshot = {
 	}>;
 };
 
+export type Admission =
+	| { decision: 'allow'; shard: Shard; handle: AcquireHandle }
+	| {
+			decision: Exclude<RouteDecision, 'allow'>;
+			shard: null;
+			emptiedBucket?: string;
+	  };
 export type Router = {
+	admit: (request: RouteRequest) => Admission;
 	route: (request: RouteRequest) => RouteResult;
 	/**
 	 * Count one active connection against the tenant's cap. Pass the id of the
@@ -379,7 +388,10 @@ const makeRendezvousStrategy =
 			const shard = shards[i]!;
 			const baseWeight = shard.weight ?? 1;
 			if (baseWeight <= 0) continue;
-			const loadValue = load ? Math.max(load(shard.id), 0.0001) : 1;
+			const value = load ? load(shard.id) : 1;
+			if (!Number.isFinite(value) || value < 0)
+				throw Error('Invalid shard load');
+			const loadValue = Math.max(value, 0.0001);
 			const effectiveWeight = baseWeight / loadValue;
 			const seed = fnv1a32(`${key}|${shard.id}`);
 			const u = (seed + 1) / 0x1_0000_0000;
@@ -411,47 +423,105 @@ type Bucket = {
 };
 
 type TenantState = {
+	routes: Map<string, Bucket>;
 	active: number;
 	bucket: Bucket;
 };
 
 export const createRouter = (options: RouterOptions): Router => {
-	const clock = options.clock ?? Date.now;
+	const readClock = options.clock ?? Date.now;
+	const clock = () => {
+		const t = readClock();
+		if (!Number.isFinite(t) || t < 0) throw Error('Invalid router time');
+		return t;
+	};
+	const maxTenants = options.maxTenants ?? 10000;
+	if (!Number.isSafeInteger(maxTenants) || maxTenants < 1)
+		throw Error('Invalid tenant budget');
+	const valid = (v: string) => typeof v === 'string' && v.trim().length > 0;
+	const copy = (shard: Shard): Shard => {
+		if (
+			!valid(shard.id) ||
+			!valid(shard.url) ||
+			(shard.weight !== undefined &&
+				(!Number.isFinite(shard.weight) || shard.weight <= 0)) ||
+			(shard.tenants !== undefined &&
+				(!Array.isArray(shard.tenants) || !shard.tenants.every(valid)))
+		)
+			throw Error('Invalid shard');
+		return Object.freeze({
+			...shard,
+			...(shard.tenants
+				? { tenants: Object.freeze([...shard.tenants]) }
+				: {})
+		});
+	};
+	const cap = (n: number) => {
+		if (n !== Infinity && (!Number.isSafeInteger(n) || n < 0))
+			throw Error('Invalid connection cap');
+		return n;
+	};
+	const bucket = (r: RateLimit) => {
+		if (!Number.isFinite(r.refillPerSecond) || r.refillPerSecond < 0)
+			throw Error('Invalid refill');
+		return { tokens: cap(r.tokens), refillPerSecond: r.refillPerSecond };
+	};
+	let busy = false;
+	const exclusive = <T>(f: () => T) => {
+		if (busy) throw Error('Reentrant router mutation');
+		busy = true;
+		try {
+			return f();
+		} finally {
+			busy = false;
+		}
+	};
+	const writable = () => {
+		if (busy || disposed) throw Error('Router unavailable');
+	};
+
 	const strategy = resolveStrategy(
 		options.hashStrategy ?? 'jump',
 		options.load
 	);
 	const defaultBalance: BalanceStrategy = options.balance ?? 'sticky';
+	if (
+		!['sticky', 'round-robin', 'least-connections'].includes(
+			defaultBalance
+		) ||
+		typeof strategy !== 'function'
+	)
+		throw Error('Invalid balancing strategy');
 	const configuredCap = options.perTenantConnectionCap ?? Infinity;
+	if (typeof configuredCap !== 'function') cap(configuredCap);
 	const capFor = (tenantId: string) =>
-		typeof configuredCap === 'function'
-			? configuredCap(tenantId)
-			: configuredCap;
-	const rate = options.perTenantRateLimit ?? {
-		refillPerSecond: 0,
-		tokens: Infinity
-	};
-	const perRouteRateLimits = options.perRouteRateLimits ?? {};
+		cap(
+			typeof configuredCap === 'function'
+				? configuredCap(tenantId)
+				: configuredCap
+		);
+	const rate = bucket(
+		options.perTenantRateLimit ?? { tokens: Infinity, refillPerSecond: 0 }
+	);
+	const perRouteRateLimits = new Map(
+		Object.entries(options.perRouteRateLimits ?? {}).map(([k, v]) => [
+			k,
+			bucket(v)
+		])
+	);
 	const allowHook = options.allow;
 
-	const shardList: Shard[] = [...options.shards];
+	const shardList = options.shards.map(copy);
+	if (new Set(shardList.map((s) => s.id)).size !== shardList.length)
+		throw Error('Duplicate shard');
 	const healthy = new Map<string, boolean>();
 	const draining = new Set<string>();
 	for (const shard of shardList) healthy.set(shard.id, true);
 
 	const tenants = new Map<string, TenantState>();
-	/** Per-tenant per-route bucket. Key = `${tenant}|${route}`. */
-	const routeBuckets = new Map<string, Bucket>();
 	let disposed = false;
 	// 0.3.0: OTel tracer (noop when options.tracerProvider unset).
 	const tracer = tracerOrNoop(options.tracerProvider, '@absolutejs/router');
-	// 0.2.0: cumulative operator counters. Per-shard active count is
-	// derived from `acquires` minus per-shard releases — but tracking
-	// per-shard requires routing → acquire correlation that the
-	// existing API doesn't enforce. Use point-in-time aggregation from
-	// `tenants` Map: each tenant's active count contributes to its
-	// most-recently-routed shard. (Acquire isn't shard-tagged today;
-	// adding a `shardId` to the AcquireHandle is a separate change.)
 	let totalRoutes = 0;
 	let totalAcquires = 0;
 	let lastRouteMs = 0;
@@ -472,12 +542,35 @@ export const createRouter = (options: RouterOptions): Router => {
 
 	const freshTenant = (now: number): TenantState => ({
 		active: 0,
+		routes: new Map(),
 		bucket: { lastRefillAt: now, tokens: rate.tokens }
 	});
 
-	const ensureTenant = (id: string, now: number): TenantState => {
+	const ensureTenant = (id: string, now: number): TenantState | undefined => {
+		if (!valid(id)) throw Error('Invalid tenant');
 		const found = tenants.get(id);
 		if (found) return found;
+		if (tenants.size >= maxTenants) {
+			for (const [key, state] of tenants) {
+				if (state.active) continue;
+				refillBucket(state.bucket, rate, now);
+				if (state.bucket.tokens < rate.tokens) continue;
+				let full = true;
+				for (const [route, b] of state.routes) {
+					const rule = perRouteRateLimits.get(route)!;
+					refillBucket(b, rule, now);
+					if (b.tokens < rule.tokens) {
+						full = false;
+						break;
+					}
+				}
+				if (full) {
+					tenants.delete(key);
+					break;
+				}
+			}
+			if (tenants.size >= maxTenants) return;
+		}
 		const fresh = freshTenant(now);
 		tenants.set(id, fresh);
 		return fresh;
@@ -498,14 +591,13 @@ export const createRouter = (options: RouterOptions): Router => {
 		rule: RateLimit,
 		now: number
 	): Bucket => {
-		const key = `${tenant}|${route}`;
-		const found = routeBuckets.get(key);
+		const routes = tenants.get(tenant)!.routes;
+		const found = routes.get(route);
 		if (found) return found;
-		const fresh: Bucket = { lastRefillAt: now, tokens: rule.tokens };
-		routeBuckets.set(key, fresh);
+		const fresh = { lastRefillAt: now, tokens: rule.tokens };
+		routes.set(route, fresh);
 		return fresh;
 	};
-
 	const eligibleShards = (): Shard[] =>
 		shardList.filter(
 			(shard) => healthy.get(shard.id) === true && !draining.has(shard.id)
@@ -519,6 +611,8 @@ export const createRouter = (options: RouterOptions): Router => {
 		const next = (rotation.get(key) ?? 0) + 1;
 		// Wrap well below MAX_SAFE_INTEGER so a long-lived process never
 		// reaches a float-precision plateau where `% length` stops moving.
+		if (!rotation.has(key) && rotation.size >= maxTenants)
+			rotation.delete(rotation.keys().next().value!);
 		rotation.set(key, next % 0x7fffffff);
 
 		return next;
@@ -554,7 +648,13 @@ export const createRouter = (options: RouterOptions): Router => {
 
 			return best;
 		}
-		const index = strategy(key, candidates);
+		const index = strategy(key, Object.freeze(candidates));
+		if (
+			!Number.isSafeInteger(index) ||
+			index < 0 ||
+			index >= candidates.length
+		)
+			throw Error('Invalid shard selection');
 
 		return candidates[Math.max(0, Math.min(index, candidates.length - 1))]!;
 	};
@@ -623,14 +723,14 @@ export const createRouter = (options: RouterOptions): Router => {
 			return recordRejection('no-region-shards');
 		}
 
-		if (allowHook && !allowHook(request.tenantId)) {
+		if (allowHook && allowHook(request.tenantId) !== true) {
 			return recordRejection('denied');
 		}
 
 		const now = routeStart;
 		const state = ensureTenant(request.tenantId, now);
 
-		if (state.active >= capFor(request.tenantId)) {
+		if (!state || state.active >= capFor(request.tenantId)) {
 			return recordRejection('capped');
 		}
 
@@ -649,9 +749,9 @@ export const createRouter = (options: RouterOptions): Router => {
 		let routeRule: RateLimit | null = null;
 		if (
 			request.route !== undefined &&
-			perRouteRateLimits[request.route] !== undefined
+			perRouteRateLimits.has(request.route)
 		) {
-			routeRule = perRouteRateLimits[request.route]!;
+			routeRule = perRouteRateLimits.get(request.route)!;
 			routeBucket = ensureRouteBucket(
 				request.tenantId,
 				request.route,
@@ -670,10 +770,6 @@ export const createRouter = (options: RouterOptions): Router => {
 			}
 		}
 
-		// Commit both buckets only after both passed.
-		state.bucket.tokens -= 1;
-		if (routeBucket) routeBucket.tokens -= 1;
-
 		const key =
 			request.channelId === undefined
 				? request.tenantId
@@ -683,6 +779,8 @@ export const createRouter = (options: RouterOptions): Router => {
 			candidates,
 			request.balance ?? defaultBalance
 		);
+		state.bucket.tokens -= 1;
+		if (routeBucket) routeBucket.tokens -= 1;
 		shardLoadByShard.set(
 			chosen.id,
 			(shardLoadByShard.get(chosen.id) ?? 0) + 1
@@ -691,7 +789,31 @@ export const createRouter = (options: RouterOptions): Router => {
 		return finishSpan({ decision: 'allow', shard: chosen });
 	};
 
-	const acquire: Router['acquire'] = (tenantId, shardId) => {
+	const acquire = (
+		tenantId: string,
+		shardId?: string,
+		checked = false
+	): AcquireHandle => {
+		if (disposed || !valid(tenantId)) throw Error('Router unavailable');
+		const target = shardList.find((s) => s.id === shardId);
+		if (!checked) {
+			if (allowHook && allowHook(tenantId) !== true)
+				throw Error('Tenant denied');
+			if (
+				shardId !== undefined &&
+				(!target ||
+					!healthy.get(shardId) ||
+					draining.has(shardId) ||
+					(target.tenants && !target.tenants.includes(tenantId)))
+			)
+				throw Error('Shard unavailable');
+		}
+		const state = checked
+			? tenants.get(tenantId)
+			: ensureTenant(tenantId, clock());
+		if (!state || (!checked && state.active >= capFor(tenantId)))
+			throw Error('Tenant capped');
+
 		// 0.3.0: span the acquire. It's instantaneous bookkeeping, but
 		// the per-tenant active count is one of the most operationally
 		// interesting metrics — a sustained climb signals tenants
@@ -704,17 +826,20 @@ export const createRouter = (options: RouterOptions): Router => {
 					: { [ABS_ATTRS.routeShard]: shardId })
 			}
 		});
-		const now = clock();
-		const state = ensureTenant(tenantId, now);
+
 		state.active += 1;
 		totalAcquires += 1;
 		// 0.6.0: per-shard accounting. Only shard-tagged acquires
 		// participate, so a 0.5.x caller keeps its old semantics.
 		if (shardId !== undefined)
 			shardActive.set(shardId, (shardActive.get(shardId) ?? 0) + 1);
-		span.setAttribute('abs.tenant.active', state.active);
-		span.setStatus({ code: 1 /* OK */ });
-		span.end();
+		try {
+			span.setAttribute('abs.tenant.active', state.active);
+			span.setStatus({ code: 1 /* OK */ });
+			span.end();
+		} catch {
+			/* telemetry cannot strand an accepted connection */
+		}
 		let released = false;
 		return {
 			active: state.active,
@@ -722,8 +847,10 @@ export const createRouter = (options: RouterOptions): Router => {
 				if (released) return;
 				released = true;
 				const current = tenants.get(tenantId);
-				if (current && current.active > 0) current.active -= 1;
-				if (shardId === undefined) return;
+				if (current === state && current.active > 0)
+					current.active -= 1;
+				if (shardId === undefined || !shardList.includes(target!))
+					return;
 				const active = shardActive.get(shardId);
 				if (active !== undefined && active > 0)
 					shardActive.set(shardId, active - 1);
@@ -732,23 +859,44 @@ export const createRouter = (options: RouterOptions): Router => {
 	};
 
 	return {
-		acquire,
+		acquire: (tenant, shard) => exclusive(() => acquire(tenant, shard)),
+		admit: (request) =>
+			exclusive(() => {
+				const input = { ...request };
+				const result = route(input);
+				if (result.decision !== 'allow')
+					return {
+						...result,
+						decision: result.decision,
+						shard: null
+					};
+				const shard = result.shard!;
+				return {
+					decision: 'allow',
+					shard,
+					handle: acquire(input.tenantId, shard.id, true)
+				};
+			}),
 		addShard: (shard) => {
+			writable();
 			if (shardList.some((existing) => existing.id === shard.id)) return;
-			shardList.push(shard);
+			shardList.push(copy(shard));
 			healthy.set(shard.id, true);
 		},
 		dispose: () => {
+			if (disposed) return;
+			writable();
 			disposed = true;
 			shardList.length = 0;
 			healthy.clear();
 			draining.clear();
 			tenants.clear();
-			routeBuckets.clear();
+
 			rotation.clear();
 			shardActive.clear();
 		},
 		drainShard: (id) => {
+			writable();
 			if (healthy.has(id)) draining.add(id);
 		},
 		isDraining: (id) => draining.has(id),
@@ -762,22 +910,26 @@ export const createRouter = (options: RouterOptions): Router => {
 			shardLoadDistribution: Object.fromEntries(shardLoadByShard)
 		}),
 		markHealthy: (id) => {
+			writable();
 			if (healthy.has(id)) {
 				healthy.set(id, true);
 				draining.delete(id);
 			}
 		},
 		markUnhealthy: (id) => {
+			writable();
 			if (healthy.has(id)) healthy.set(id, false);
 		},
 		removeShard: (id) => {
+			writable();
 			const at = shardList.findIndex((shard) => shard.id === id);
 			if (at >= 0) shardList.splice(at, 1);
 			healthy.delete(id);
 			draining.delete(id);
 			shardActive.delete(id);
+			shardLoadByShard.delete(id);
 		},
-		route,
+		route: (req) => exclusive(() => route({ ...req })),
 		shards: () => shardList.map((shard) => ({ ...shard })),
 		snapshot: () => {
 			const now = clock();
@@ -791,16 +943,9 @@ export const createRouter = (options: RouterOptions): Router => {
 				});
 			}
 			const routesOut: RouterSnapshot['routeBuckets'] = [];
-			for (const [key, bucket] of routeBuckets) {
-				const pipe = key.indexOf('|');
-				if (pipe < 0) continue;
-				routesOut.push({
-					lastRefillAt: bucket.lastRefillAt,
-					route: key.slice(pipe + 1),
-					tenant: key.slice(0, pipe),
-					tokens: bucket.tokens
-				});
-			}
+			for (const [tenant, state] of tenants)
+				for (const [route, bucket] of state.routes)
+					routesOut.push({ tenant, route, ...bucket });
 			return {
 				at: now,
 				routeBuckets: routesOut,
@@ -818,32 +963,92 @@ export const createRouter = (options: RouterOptions): Router => {
 				version: 1
 			};
 		},
-		restore: (snap, restoreOptions) => {
-			tenants.clear();
-			routeBuckets.clear();
-			draining.clear();
-			for (const t of snap.tenants) {
-				tenants.set(t.tenant, {
-					active: restoreOptions?.resetConnections ? 0 : t.active,
-					bucket: { lastRefillAt: t.lastRefillAt, tokens: t.tokens }
-				});
-			}
-			for (const r of snap.routeBuckets) {
-				routeBuckets.set(`${r.tenant}|${r.route}`, {
-					lastRefillAt: r.lastRefillAt,
-					tokens: r.tokens
-				});
-			}
-			shardActive.clear();
-			for (const shard of snap.shards) {
-				healthy.set(shard.id, shard.healthy);
-				if (shard.draining) draining.add(shard.id);
-				// Connections do not survive a process restart, so
-				// `resetConnections` zeroes per-shard counts the same way it
-				// zeroes per-tenant ones.
-				if (!restoreOptions?.resetConnections && shard.active > 0)
-					shardActive.set(shard.id, shard.active);
-			}
-		}
+		restore: (snap, opts) =>
+			exclusive(() => {
+				const invalid = () => {
+					throw Error('Invalid or incompatible router snapshot');
+				};
+				if (
+					disposed ||
+					tenants.size ||
+					snap.version !== 1 ||
+					snap.tenants.length > maxTenants ||
+					snap.shards.length !== shardList.length ||
+					!Number.isFinite(snap.at) ||
+					snap.at < 0 ||
+					snap.at > clock()
+				)
+					invalid();
+				const pending = new Map<string, TenantState>(),
+					seen = new Set<string>();
+				const amount = (n: number) => {
+					if (!Number.isSafeInteger(n) || n < 0) invalid();
+					return opts?.resetConnections ? 0 : n;
+				};
+				const read = (b: Bucket, rule: RateLimit) => {
+					const tokens =
+						b.tokens === null && rule.tokens === Infinity
+							? Infinity
+							: b.tokens;
+					if (
+						!Number.isFinite(b.lastRefillAt) ||
+						b.lastRefillAt < 0 ||
+						b.lastRefillAt > snap.at ||
+						(tokens !== Infinity && !Number.isFinite(tokens)) ||
+						tokens < 0 ||
+						tokens > rule.tokens
+					)
+						invalid();
+					return { tokens, lastRefillAt: b.lastRefillAt };
+				};
+				for (const t of snap.tenants) {
+					if (!valid(t.tenant) || pending.has(t.tenant)) invalid();
+					pending.set(t.tenant, {
+						active: amount(t.active),
+						bucket: read(t, rate),
+						routes: new Map()
+					});
+				}
+				for (const r of snap.routeBuckets) {
+					const state = pending.get(r.tenant),
+						rule = perRouteRateLimits.get(r.route);
+					if (!state || !rule || state.routes.has(r.route))
+						return invalid();
+					state.routes.set(r.route, read(r, rule));
+				}
+				const counts = new Map<string, number>();
+				for (const shard of snap.shards) {
+					const prior = shardList.find((s) => s.id === shard.id);
+					if (
+						!prior ||
+						prior.weight !== shard.weight ||
+						prior.url !== shard.url ||
+						prior.region !== shard.region ||
+						JSON.stringify(prior.tenants) !==
+							JSON.stringify(shard.tenants) ||
+						seen.has(shard.id) ||
+						typeof shard.healthy !== 'boolean' ||
+						typeof shard.draining !== 'boolean'
+					)
+						invalid();
+					seen.add(shard.id);
+					counts.set(shard.id, amount(shard.active));
+				}
+				if (
+					[...counts.values()].reduce((a, b) => a + b, 0) >
+					[...pending.values()].reduce((a, b) => a + b.active, 0)
+				)
+					invalid();
+				for (const [tenant, state] of pending)
+					tenants.set(tenant, state);
+				draining.clear();
+				shardActive.clear();
+				for (const shard of snap.shards) {
+					healthy.set(shard.id, shard.healthy);
+					if (shard.draining) draining.add(shard.id);
+					const count = counts.get(shard.id)!;
+					if (count) shardActive.set(shard.id, count);
+				}
+			})
 	};
 };

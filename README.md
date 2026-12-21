@@ -10,6 +10,16 @@ for a subset of tenants) and decides — per request:
 3. Is the tenant over its rate limit?
 4. Is the chosen shard healthy?
 
+## Migrating to 0.12
+
+Use `router.admit(request)` for gateways. A successful result includes the shard and an idempotent handle. Always release on completion, failure or cancellation. Bun holds the slot for the HTTP body or WebSocket lifetime. When calling the gateway directly, consume or cancel every body. Configure upstream timeouts as positive integer milliseconds.
+
+- Custom Bun gateway wrappers must expose admit. Preserve the returned handle. Use one admission per attempt, including retries. Never call route first since it spends a token.
+- Legacy route still consumes tokens without reserving a connection. A subsequent acquire may throw when a cap, access decision or named shard has changed. Untagged acquire only tracks tenant capacity. Apply region and rate policy through admit.
+- maxTenants defaults to 10,000 per router. Size for active tenants and outstanding rate limits. Only idle tenants with every bucket full can be reclaimed. Otherwise admission returns capped (HTTP 429). A depleted bucket with zero refill persists. Rotation cursors have a separate limit of the same size.
+- Use unique shard IDs, positive weights, nonnegative integer capacities and finite nonnegative refill rates. Invalid dynamic caps throw. Router accounting is local to one instance.
+- Restore a trusted v1 snapshot into a fresh router with matching shards, limits and clock. Validate any old route buckets containing pipe delimiters against source records before migration. Set resetConnections only after confirming old transports are gone. A rejected snapshot leaves existing state intact.
+
 The core remains transport-independent. For Bun, the `/bun` subpath provides
 streaming HTTP proxying and a bidirectional WebSocket bridge while holding the
 router acquire handle for the real request/socket lifetime.
@@ -49,11 +59,11 @@ const router = createRouter({
 });
 
 // In your WS upgrade handler:
-const decision = router.route({ tenantId, channelId });
+const decision = router.admit({ tenantId, channelId });
 if (decision.decision !== 'allow') {
 	return new Response(decision.decision, { status: 429 });
 }
-const handle = router.acquire(tenantId);
+const handle = decision.handle;
 ws.data = {
 	...ws.data,
 	release: handle.release,

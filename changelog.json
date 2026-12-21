@@ -5,6 +5,27 @@
 		{
 			"changes": [
 				{
+					"kind": "breaking",
+					"migration": {
+						"instruction": "Switch gateway wrappers to admit, handle refused legacy acquires, size maxTenants and restore only into fresh routers. See README.",
+						"manual": true
+					},
+					"summary": "Reserve connection slots atomically and account for streaming HTTP bodies and bounded tenant state",
+					"symbols": [
+						"RouterOptions",
+						"Router",
+						"createRouter",
+						"BunGatewayOptions",
+						"createBunGateway"
+					]
+				}
+			],
+			"date": "2026-12-21",
+			"version": "0.12.0"
+		},
+		{
+			"changes": [
+				{
 					"kind": "changed",
 					"summary": "Upgrade the shared tracing dependency to Telemetry 0.5 and verify the tracing integration."
 				}

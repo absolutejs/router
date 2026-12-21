@@ -65,7 +65,7 @@ export type UpstreamFailure = {
 };
 
 export type BunGatewayOptions = {
-	router: Pick<Router, 'acquire' | 'route'>;
+	router: Pick<Router, 'admit'>;
 	resolve: (
 		request: Request
 	) => BunGatewayResolution | Promise<BunGatewayResolution>;
@@ -434,6 +434,55 @@ const releaseOnce = (handle: AcquireHandle) => {
 	};
 };
 
+// Keep the slot while downstream backpressure pauses upstream reads.
+function tracked(
+	response: Response,
+	signal: AbortSignal,
+	release: () => void
+): Response {
+	if (!response.body) {
+		release();
+		return response;
+	}
+	const reader = response.body.getReader();
+	let closed = false;
+	const finish = () => {
+		if (closed) return;
+		closed = true;
+		signal.removeEventListener('abort', abort);
+		release();
+	};
+	const abort = () => {
+		finish();
+		void reader.cancel().catch(() => {});
+	};
+	if (signal.aborted) abort();
+	else signal.addEventListener('abort', abort, { once: true });
+	return new Response(
+		new ReadableStream<Uint8Array>(
+			{
+				async pull(controller) {
+					try {
+						const chunk = await reader.read();
+						if (chunk.done) {
+							finish();
+							controller.close();
+						} else controller.enqueue(chunk.value);
+					} catch (error) {
+						finish();
+						controller.error(error);
+					}
+				},
+				cancel(reason) {
+					finish();
+					return reader.cancel(reason);
+				}
+			},
+			{ highWaterMark: 0 }
+		),
+		response
+	);
+}
 const sendToClient = (
 	data: BunGatewaySocketData,
 	message: string | ArrayBuffer
@@ -494,6 +543,26 @@ const validCloseCode = (code: number) =>
 		: WEBSOCKET_INTERNAL_ERROR;
 
 export const createBunGateway = (options: BunGatewayOptions) => {
+	if (
+		typeof options.router?.admit !== 'function' ||
+		typeof options.resolve !== 'function'
+	)
+		throw Error('Gateway requires atomic admission and resolution');
+	const live = options.upstreamLiveness;
+	for (const n of [
+		options.upstreamOpenTimeoutMs,
+		options.upstreamHeadersTimeoutMs,
+		live?.afterMs,
+		live?.connectTimeoutMs
+	])
+		if (
+			n !== undefined &&
+			(!Number.isSafeInteger(n) || n < 1 || n > 2147483647)
+		)
+			throw Error('Invalid gateway deadline');
+	if (live !== undefined && live?.afterMs === undefined)
+		throw Error('Specify a liveness interval');
+
 	const retryMethods = new Set(
 		options.retry === false
 			? []
@@ -506,6 +575,8 @@ export const createBunGateway = (options: BunGatewayOptions) => {
 			? 0
 			: (options.retry?.attempts ?? DEFAULT_RETRY_ATTEMPTS);
 
+	if (!Number.isSafeInteger(retryAttempts) || retryAttempts < 0)
+		throw Error('Invalid retry count');
 	/* One upstream, then — if it could not be reached and the request is
 	 * safe to repeat — the next shard the router picks without it. */
 	const serveHttp = async (
@@ -513,27 +584,26 @@ export const createBunGateway = (options: BunGatewayOptions) => {
 		routeRequest: RouteRequest,
 		shard: Shard,
 		clientAddress: SocketAddress | null | undefined,
-		tried: readonly string[]
+		tried: readonly string[],
+		handle: AcquireHandle
 	): Promise<Response> => {
-		// Tag the acquire with the shard so per-shard active counts stay
-		// accurate for the whole request lifetime — that's what
-		// 'least-connections' balancing reads.
-		const release = releaseOnce(
-			options.router.acquire(routeRequest.tenantId, shard.id)
-		);
+		const release = releaseOnce(handle);
 		let failure: unknown;
 		try {
-			return await proxyHttp(
-				request,
-				targetFor(shard, request, options.target),
-				clientAddress,
-				options,
-				options.upstreamHeadersTimeoutMs,
-				options.upstreamLiveness
+			return tracked(
+				await proxyHttp(
+					request,
+					targetFor(shard, request, options.target),
+					clientAddress,
+					options,
+					options.upstreamHeadersTimeoutMs,
+					options.upstreamLiveness
+				),
+				request.signal,
+				release
 			);
 		} catch (error) {
 			failure = error;
-		} finally {
 			release();
 		}
 		const kind: UpstreamFailureKind =
@@ -555,7 +625,7 @@ export const createBunGateway = (options: BunGatewayOptions) => {
 			retryMethods.has(request.method.toUpperCase());
 		const attempted = [...tried, shard.id];
 		const next = retryable
-			? options.router.route({
+			? options.router.admit({
 					...routeRequest,
 					excludeShards: [
 						...(routeRequest.excludeShards ?? []),
@@ -569,7 +639,8 @@ export const createBunGateway = (options: BunGatewayOptions) => {
 				routeRequest,
 				next.shard,
 				clientAddress,
-				attempted
+				attempted,
+				next.handle
 			);
 		options.onError?.(failure, request);
 
@@ -589,27 +660,25 @@ export const createBunGateway = (options: BunGatewayOptions) => {
 		const routeRequest = await options.resolve(request);
 		if (routeRequest === null)
 			return new Response('Unknown tenant', { status: HTTP_NOT_FOUND });
-		const decision = options.router.route(routeRequest);
+		const clientAddress = server.requestIP(request);
+		const decision = options.router.admit(routeRequest);
 		if (decision.decision !== 'allow' || decision.shard === null)
 			return rejection(decision.decision);
 
-		const clientAddress = server.requestIP(request);
 		if (request.headers.get('upgrade')?.toLowerCase() !== 'websocket')
 			return serveHttp(
 				request,
 				routeRequest,
 				decision.shard,
 				clientAddress,
-				[]
+				[],
+				decision.handle
 			);
 
-		const target = targetFor(decision.shard, request, options.target);
-		// The socket's whole lifetime counts against its shard.
-		const release = releaseOnce(
-			options.router.acquire(routeRequest.tenantId, decision.shard.id)
-		);
-
+		const release = releaseOnce(decision.handle);
+		let socket: WebSocket | undefined;
 		try {
+			const target = targetFor(decision.shard, request, options.target);
 			const upstream = await connectWebSocket(
 				request,
 				target,
@@ -618,6 +687,7 @@ export const createBunGateway = (options: BunGatewayOptions) => {
 				clientAddress,
 				options
 			);
+			socket = upstream;
 			const data: BunGatewaySocketData = {
 				pending: [],
 				release,
@@ -639,6 +709,7 @@ export const createBunGateway = (options: BunGatewayOptions) => {
 			});
 		} catch (error) {
 			release();
+			socket?.close();
 			options.onError?.(error, request);
 
 			return new Response('Upstream WebSocket unavailable', {
