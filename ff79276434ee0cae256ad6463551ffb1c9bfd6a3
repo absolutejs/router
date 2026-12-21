@@ -1,0 +1,14 @@
+{
+  "outcome": {
+    "commit": "ff79276434ee0cae256ad6463551ffb1c9bfd6a3",
+    "package": "@absolutejs/router",
+    "version": "0.12.0",
+    "workflow": "https://github.com/absolutejs/router/actions/runs/50890231295",
+    "localCiAndNpmSha256": "b5460a208d2b0e88c26ab68f4069b1db155e7001686efae3b5b0e757786aec33",
+    "npmIntegrity": "sha512-H4ubh25FhYs9tpbaZxAHAsKsy34lQKNx2WctLOcD2xaLKXnNtyIC9RselAH+P1vRbqiWCVNa98QkCkezzgthVg==",
+    "consumer": "https://github.com/absolutejs/doctor/blob/6cb5b99/tests/capacity-consumer.mjs",
+    "installed": "Installed Doctor, Runtime crash recovery and Router admission passed"
+  },
+  "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA2NMKn6A0ax8cg0D5bK171gwqMjwzkavmOVqiUqN5Aq4=\n-----END PUBLIC KEY-----\n",
+  "signature": "GqI3iET3oCp2iUoFiywBq4/CLVorNUTXMGGgT4YzVsyPsJ21ndIBIFeK9pFje86LZVCNs6bnFmLV/935DREeDQ=="
+}
