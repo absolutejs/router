@@ -1,0 +1,22 @@
+{
+  "publicKey": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA2NMKn6A0ax8cg0D5bK171gwqMjwzkavmOVqiUqN5Aq4=\n-----END PUBLIC KEY-----\n",
+  "algorithm": "Ed25519",
+  "statement": {
+    "name": "@absolutejs/router",
+    "version": "0.12.0",
+    "repository": "https://github.com/absolutejs/router.git",
+    "commit": "ff79276434ee0cae256ad6463551ffb1c9bfd6a3",
+    "tree": "b64c7e819d1a231331442af24dd9f64452a5a930",
+    "runtime": "bun 1.4.2",
+    "os": "linux",
+    "arch": "x64",
+    "target": "https://registry.npmjs.org/ latest public",
+    "workflow": "4713b5eff416e8c689dae1faa347bfc76d57736ac67c9bf8746b45faf9b3ea12",
+    "lock": "1c9ec428f55ea7b4a15b533482fda609a66b8c251595e16964f2ab91973e85ed",
+    "proof": "03359c749b98b081917fe98c2cb56a7a4c754a11e15f0ee2f510d18a57334c33",
+    "diagnostics": "214790d25437e555f1fa8f9489302346fdad1ac4714191b5b180a8c69a46cd80",
+    "archiveSha256": "b5460a208d2b0e88c26ab68f4069b1db155e7001686efae3b5b0e757786aec33",
+    "archiveSignature": "l/pSgcHNJnAukVTZjLrjCB1vs9AayhDF06mmBckaw2N/FgE2by0pkEt5m0bf2ZckXSEXrmy0d1fQ8y6PbG17CA=="
+  },
+  "signature": "G18Io1joZ0BEHIgtVjvHez/+/Doz9Yupi3ThhqSUu/+XN5xURcSDtkM7n1iRov0ArL0GV+OZ6gEbTA/xoCykAw=="
+}
