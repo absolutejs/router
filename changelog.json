@@ -5,6 +5,16 @@
 		{
 			"changes": [
 				{
+					"kind": "fixed",
+					"summary": "Health files a response the client calls invalid as \"invalid\" again: the classifier's word boundaries had been written as backspace characters, so that pattern never matched and such failures counted as generic errors"
+				}
+			],
+			"date": "2026-12-21",
+			"version": "0.12.2"
+		},
+		{
+			"changes": [
+				{
 					"kind": "added",
 					"summary": "Health checks for @absolutejs/health at @absolutejs/router/health: upstream shards that are unreachable or send no headers in time (recorded by the Bun gateway, per shard id), a throwing tenant resolver, requests that find no shard, and, given the router, a snapshot check that fails when no shard is healthy and accepting work and warns on unhealthy or draining shards. Rate limits, caps and denials never count",
 					"symbols": [
