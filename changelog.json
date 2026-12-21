@@ -5,6 +5,20 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "Health checks for @absolutejs/health at @absolutejs/router/health: upstream shards that are unreachable or send no headers in time (recorded by the Bun gateway, per shard id), a throwing tenant resolver, requests that find no shard, and, given the router, a snapshot check that fails when no shard is healthy and accepting work and warns on unhealthy or draining shards. Rate limits, caps and denials never count",
+					"symbols": [
+						"createRouterHealthChecks",
+						"clearRouterHealthLog"
+					]
+				}
+			],
+			"date": "2026-12-21",
+			"version": "0.12.1"
+		},
+		{
+			"changes": [
+				{
 					"kind": "breaking",
 					"migration": {
 						"instruction": "Switch gateway wrappers to admit, handle refused legacy acquires, size maxTenants and restore only into fresh routers. See README.",

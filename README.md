@@ -309,3 +309,24 @@ vanished gets no refusal, so a request would hang. After `afterMs` with no
 response headers, the gateway tries a TCP connection to the upstream: a slow app
 still accepts one and is left to answer, and a failed connection stops the
 request as unreachable, so `onUpstreamFailure` and `retry` apply within seconds.
+
+## Health checks
+
+`@absolutejs/router/health` gives checks for `@absolutejs/health` (an
+optional peer):
+
+```ts
+import { createRouterHealthChecks } from '@absolutejs/router/health';
+
+createRouterHealthChecks({ router });
+```
+
+| Check              | Fails when                                                                                    |
+| ------------------ | --------------------------------------------------------------------------------------------- |
+| `router_upstreams` | Upstream shards keep failing: unreachable, or no response headers in time. Keyed by shard id. |
+| `router_resolve`   | The gateway's `resolve` keeps throwing.                                                       |
+| `router_routing`   | Requests keep finding no shard (none healthy, none for the tenant or region).                 |
+| `router_shards`    | With `router`: no shard is healthy and accepting work. Unhealthy or draining shards warn.     |
+
+The Bun gateway records everything itself. Rate limits, caps and denials
+are the router doing its job and never count.

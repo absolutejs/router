@@ -19,6 +19,11 @@ import type {
 	Router,
 	Shard
 } from './index';
+import {
+	recordRouterFailure,
+	recordRouterProblem,
+	recordRouterSuccess
+} from './healthLog';
 
 const HTTP_BAD_GATEWAY = 502;
 const HTTP_GATEWAY_TIMEOUT = 504;
@@ -542,6 +547,12 @@ const validCloseCode = (code: number) =>
 		? code
 		: WEBSOCKET_INTERNAL_ERROR;
 
+const NO_SHARD: ReadonlySet<RouteDecision> = new Set([
+	'no-shards',
+	'no-tenant-shards',
+	'no-region-shards'
+]);
+
 export const createBunGateway = (options: BunGatewayOptions) => {
 	if (
 		typeof options.router?.admit !== 'function' ||
@@ -590,7 +601,7 @@ export const createBunGateway = (options: BunGatewayOptions) => {
 		const release = releaseOnce(handle);
 		let failure: unknown;
 		try {
-			return tracked(
+			const response = tracked(
 				await proxyHttp(
 					request,
 					targetFor(shard, request, options.target),
@@ -602,6 +613,9 @@ export const createBunGateway = (options: BunGatewayOptions) => {
 				request.signal,
 				release
 			);
+			recordRouterSuccess('upstreams', shard.id);
+
+			return response;
 		} catch (error) {
 			failure = error;
 			release();
@@ -611,6 +625,11 @@ export const createBunGateway = (options: BunGatewayOptions) => {
 				? 'timeout'
 				: 'unreachable';
 		const clientGone = request.signal.aborted;
+		if (!clientGone) {
+			if (kind === 'timeout')
+				recordRouterProblem('upstreams', shard.id, 'timeout');
+			else recordRouterFailure('upstreams', shard.id, failure);
+		}
 		if (!clientGone)
 			options.onUpstreamFailure?.({
 				error: failure,
@@ -657,11 +676,24 @@ export const createBunGateway = (options: BunGatewayOptions) => {
 		request: Request,
 		server: Server<BunGatewaySocketData>
 	): Promise<Response | undefined> => {
-		const routeRequest = await options.resolve(request);
+		let routeRequest: BunGatewayResolution;
+		try {
+			routeRequest = await options.resolve(request);
+		} catch (error) {
+			recordRouterFailure('resolve', 'resolve', error);
+			throw error;
+		}
+		recordRouterSuccess('resolve', 'resolve');
 		if (routeRequest === null)
 			return new Response('Unknown tenant', { status: HTTP_NOT_FOUND });
 		const clientAddress = server.requestIP(request);
 		const decision = options.router.admit(routeRequest);
+		/* No shard to send it to is an outage; rate limits, caps and denials
+		 * are the router doing its job. */
+		if (NO_SHARD.has(decision.decision))
+			recordRouterProblem('routing', 'routing', 'down');
+		else if (decision.decision === 'allow')
+			recordRouterSuccess('routing', 'routing');
 		if (decision.decision !== 'allow' || decision.shard === null)
 			return rejection(decision.decision);
 
@@ -688,6 +720,7 @@ export const createBunGateway = (options: BunGatewayOptions) => {
 				options
 			);
 			socket = upstream;
+			recordRouterSuccess('upstreams', decision.shard.id);
 			const data: BunGatewaySocketData = {
 				pending: [],
 				release,
@@ -710,6 +743,8 @@ export const createBunGateway = (options: BunGatewayOptions) => {
 		} catch (error) {
 			release();
 			socket?.close();
+			if (!request.signal.aborted)
+				recordRouterFailure('upstreams', decision.shard.id, error);
 			options.onError?.(error, request);
 
 			return new Response('Upstream WebSocket unavailable', {
