@@ -112,8 +112,9 @@ export type BunGatewayOptions = {
 	 * unroutable before any response) to another shard. Only methods that are
 	 * safe to repeat are retried. Each retry is a fresh `route()` that
 	 * excludes the shards already tried, so it is balanced, capped and rate
-	 * limited like any request. `false` turns retries off. Default: one retry
-	 * for GET, HEAD and OPTIONS. Added in 0.8.0.
+	 * limited like any request. When no other shard can take it, the retry
+	 * goes to one already tried (since 0.12.3). `false` turns retries off.
+	 * Default: one retry for GET, HEAD and OPTIONS. Added in 0.8.0.
 	 */
 	retry?: false | { attempts?: number; methods?: readonly string[] };
 	/**
@@ -643,7 +644,7 @@ export const createBunGateway = (options: BunGatewayOptions) => {
 			tried.length < retryAttempts &&
 			retryMethods.has(request.method.toUpperCase());
 		const attempted = [...tried, shard.id];
-		const next = retryable
+		const elsewhere = retryable
 			? options.router.admit({
 					...routeRequest,
 					excludeShards: [
@@ -652,6 +653,13 @@ export const createBunGateway = (options: BunGatewayOptions) => {
 					]
 				})
 			: null;
+		/* No other copy to ask, and the only one may just have missed a
+		 * connection: ask it once more rather than answer 502 (one lost
+		 * connection cost a single-copy site a visitor, 2026-12-28). */
+		const next =
+			retryable && elsewhere?.decision !== 'allow'
+				? options.router.admit(routeRequest)
+				: elsewhere;
 		if (next?.decision === 'allow' && next.shard !== null)
 			return serveHttp(
 				request,
