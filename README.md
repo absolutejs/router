@@ -294,7 +294,9 @@ A request whose upstream cannot be reached (refused, reset or unroutable
 before any response) is sent once more, to another shard, when its method is
 safe to repeat: GET, HEAD and OPTIONS by default. The retry is an ordinary
 `route()` with the failed shard in `excludeShards`, so it is balanced, capped
-and rate limited like the first. A POST is never sent twice. Tune it with
+and rate limited like the first. With no other shard to ask, the same one is
+asked again, so one lost connection doesn't fail a site that has a single copy
+(since 0.12.3). A POST is never sent twice. Tune it with
 `retry: { attempts, methods }`, or turn it off with `retry: false`.
 
 `onUpstreamFailure` is called for each upstream that failed a request, so the

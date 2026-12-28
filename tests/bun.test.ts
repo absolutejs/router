@@ -361,7 +361,9 @@ describe('Bun gateway adapter', () => {
 		const seen: string[] = [];
 		const upstream = Bun.serve({
 			fetch: (request, server) => {
-				seen.push(`${new URL(request.url).pathname} cookie=${request.headers.get('cookie')}`);
+				seen.push(
+					`${new URL(request.url).pathname} cookie=${request.headers.get('cookie')}`
+				);
 				if (server.upgrade(request)) return undefined;
 
 				return new Response('ok');
@@ -483,6 +485,69 @@ describe('Bun gateway adapter', () => {
 			await closeServer(edge);
 			await closeServer(upstream);
 		}
+	});
+
+	/* Closes its first connection unanswered, then serves. */
+	const missesOne = () => {
+		const seen = { connections: 0 };
+		const listener = Bun.listen({
+			hostname: '127.0.0.1',
+			port: 0,
+			socket: {
+				data: (socket) => {
+					seen.connections += 1;
+					if (seen.connections === 1) {
+						socket.terminate();
+
+						return;
+					}
+					socket.end(
+						'HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nserved'
+					);
+				}
+			}
+		});
+
+		return { listener, seen };
+	};
+
+	const askOnlyCopy = async (method: string) => {
+		const { listener, seen } = missesOne();
+		const gateway = createBunGateway({
+			resolve: () => ({ tenantId: 'alpha' }),
+			router: createRouter({
+				shards: [
+					{ id: 'only', url: `http://127.0.0.1:${listener.port}` }
+				]
+			})
+		});
+		const edge = Bun.serve({ ...gateway, port: 0 });
+
+		try {
+			const response = await fetch(`http://127.0.0.1:${edge.port}/`, {
+				method,
+				...(method === 'POST' ? { body: 'order' } : {})
+			});
+
+			return { connections: seen.connections, status: response.status };
+		} finally {
+			await closeServer(edge);
+			listener.stop(true);
+		}
+	};
+
+	test('the only copy is asked once more when a connection to it is lost', async () => {
+		expect(await askOnlyCopy('GET')).toEqual({
+			connections: 2,
+			status: 200
+		});
+	});
+
+	test('a request that is not safe to repeat is never sent twice', async () => {
+		expect(await askOnlyCopy('POST')).toEqual({
+			connections: 1,
+			status: 502
+		});
 	});
 
 	test('a host that stops accepting connections mid-request is retried elsewhere', async () => {

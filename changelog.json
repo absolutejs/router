@@ -6,6 +6,19 @@
 			"changes": [
 				{
 					"kind": "fixed",
+					"summary": "A safe request whose only shard lost the connection is sent to it once more, instead of answering 502. Requests that aren't safe to repeat are still never sent twice.",
+					"symbols": [
+						"createBunGateway"
+					]
+				}
+			],
+			"date": "2026-12-28",
+			"version": "0.12.3"
+		},
+		{
+			"changes": [
+				{
+					"kind": "fixed",
 					"summary": "Health files a response the client calls invalid as \"invalid\" again: the classifier's word boundaries had been written as backspace characters, so that pattern never matched and such failures counted as generic errors"
 				}
 			],
