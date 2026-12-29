@@ -5,6 +5,16 @@
 		{
 			"changes": [
 				{
+					"kind": "added",
+					"summary": "Ship offline router diagnostics through the ./diagnostics export for Doctor 0.147.0 and later."
+				}
+			],
+			"date": "2026-12-29",
+			"version": "0.12.4"
+		},
+		{
+			"changes": [
+				{
 					"kind": "fixed",
 					"summary": "A safe request whose only shard lost the connection is sent to it once more, instead of answering 502. Requests that aren't safe to repeat are still never sent twice.",
 					"symbols": [
